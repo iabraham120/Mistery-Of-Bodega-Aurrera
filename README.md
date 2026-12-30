@@ -45,7 +45,7 @@ This project is just getting started! To make the game more robust, complete, an
 | :--- | :--- | :---: |
 | **Art & Visuals** | Replace placeholder assets with final custom sprites (character and store designs). | ⏳ Coming Soon |
 | **Gameplay** | Introduce new interactive items and objects around the store. | ⏳ Coming Soon |
-| **Minigames** | Design and implement brand-new minigames for the daytime phase. | ⏳ Coming Soon |
+| **Minigames** | Design and implement brand-new minigames for the daytime phase. | ✅ |
 | **Narrative** | Expand the lore with more dialogue options and unique client/boss interactions. | ⏳ Coming Soon |
 | **Content** | Add alternate endings based on how many nights it takes you to recover the contract. | ⏳ Coming Soon |
 
