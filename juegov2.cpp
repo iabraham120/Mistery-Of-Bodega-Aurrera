@@ -1,4 +1,3 @@
-
 /*
  * "The Mystery Of Jueves De Frescura" - EDICIÓN EXTREMA
  * =======================================================
@@ -52,6 +51,10 @@
 
 #define HIDE_DIST     14.0f
 
+#define MAX_SEQ           6      // Flechas máximas al escanear
+#define SEQ_SECONDS    5.0f      // Tiempo para escanear
+#define CHANGE_SECONDS 6.0f      // Tiempo para dar el cambio
+
 #define SUSPICION_MAX     100.0f
 #define SUSPICION_RISE     1.8f   // Antes 1.4 (Sube más rápido)
 #define SUSPICION_FALL     0.4f   // Antes 0.6 (Baja más lento)
@@ -70,7 +73,7 @@ typedef enum {
     PHASE_DIALOG
 } GamePhase;
 
-typedef enum { MINI_QTE, MINI_MASH } MiniType;
+typedef enum { MINI_QTE, MINI_MASH, MINI_SEQUENCE, MINI_CHANGE, MINI_COUNT } MiniType;
 typedef enum {
     MANAGER_PATROL,
     MANAGER_CHASE,
@@ -122,6 +125,9 @@ typedef struct {
     float qte_cursor, qte_window, qte_win_size;
     int   mash_count, mash_needed;
     float mash_timer;
+    float mini_timer;                    // 0.0 = inicio, 1.0 = se acabó
+    int   seq[MAX_SEQ], seq_len, seq_pos;
+    int   price, paid, options[3], correct_option;
 } Customer;
 
 typedef struct {
@@ -340,6 +346,40 @@ int   day_money_count()      {
 }
 
 /* ================================================================
+   PREPARAR MINIJUEGOS NUEVOS
+   ================================================================ */
+void setup_sequence(Customer* c)
+{
+    c->seq_len = 3 + (current_day + 1) / 2;   // Días 1-5: 4,4,5,5,6
+    if(c->seq_len > MAX_SEQ) c->seq_len = MAX_SEQ;
+    for(int i=0;i<c->seq_len;i++)
+        c->seq[i] = rand()%4;                 // 0=arriba 1=abajo 2=izq 3=der
+}
+
+void setup_change(Customer* c)
+{
+    c->price = 11 + rand()%88;                // $11 a $98
+    c->paid  = (c->price < 50) ? 50 : 100;
+    int change = c->paid - c->price;
+
+    c->correct_option = rand()%3;
+    c->options[c->correct_option] = change;
+
+    const int offsets[] = {-10,-2,-1,1,2,10};
+    for(int i=0;i<3;i++){
+        if(i==c->correct_option) continue;
+        bool valid;
+        do{
+            c->options[i] = change + offsets[rand()%6];
+            valid = c->options[i] > 0;
+            for(int j=0;j<3;j++)              // que no se repita
+                if(j!=i && (j<i || j==c->correct_option) && c->options[j]==c->options[i])
+                    valid = false;
+        } while(!valid);
+    }
+}
+
+/* ================================================================
    SPAWN
    ================================================================ */
 void spawn_customer(int i)
@@ -357,13 +397,17 @@ void spawn_customer(int i)
     customers[i].active=true;
     customers[i].mini_active=customers[i].mini_done=customers[i].mini_success=false;
     customers[i].result_timer=0;
-    customers[i].mini_type=(rand()%2)?MINI_QTE:MINI_MASH;
+    customers[i].mini_type=(MiniType)(rand()%MINI_COUNT);
     customers[i].qte_cursor=0;
     customers[i].qte_window=0.25f+(rand()%50)/100.0f;
     customers[i].qte_win_size=0.08f+(rand()%10)/100.0f;
     customers[i].mash_count=0;
     customers[i].mash_needed=8+rand()%(3+current_day*2);
     customers[i].mash_timer=0;
+    customers[i].mini_timer=0;
+    customers[i].seq_pos=0;
+    setup_sequence(&customers[i]);
+    setup_change(&customers[i]);
 }
 
 void spawn_item(int i, ItemType type)
@@ -555,6 +599,43 @@ void load_game_binary() {
 }
 
 /* ================================================================
+   UPDATE ─ MINIJUEGOS NUEVOS
+   Regresan true cuando el minijuego terminó; *success dice si ganaste.
+   ================================================================ */
+bool update_sequence(Customer* c, bool keys_pressed[], bool* success)
+{
+    const int arrows[4] = {ALLEGRO_KEY_UP, ALLEGRO_KEY_DOWN,
+                           ALLEGRO_KEY_LEFT, ALLEGRO_KEY_RIGHT};
+    *success = false;
+    c->mini_timer += 1.0f/(FPS*SEQ_SECONDS);
+    if(c->mini_timer>=1.0f) return true;
+
+    for(int k=0;k<4;k++){
+        if(!keys_pressed[arrows[k]]) continue;
+        if(k != c->seq[c->seq_pos]) return true;   // flecha equivocada
+        c->seq_pos++;
+        if(c->seq_pos >= c->seq_len){ *success=true; return true; }
+        break;                                     // una flecha por frame
+    }
+    return false;
+}
+
+bool update_change(Customer* c, bool keys_pressed[], bool* success)
+{
+    *success = false;
+    c->mini_timer += 1.0f/(FPS*CHANGE_SECONDS);
+    if(c->mini_timer>=1.0f) return true;
+
+    for(int k=0;k<3;k++){
+        if(keys_pressed[ALLEGRO_KEY_1+k] || keys_pressed[ALLEGRO_KEY_PAD_1+k]){
+            *success = (k == c->correct_option);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ================================================================
    UPDATE ─ TARDE
    ================================================================ */
 void update_afternoon(bool keys[], bool keys_pressed[])
@@ -611,11 +692,16 @@ void update_afternoon(bool keys[], bool keys_pressed[])
 
         float dx=player.x+PLAYER_SIZE/2.0f-customers[i].x;
         float dy=player.y+PLAYER_SIZE/2.0f-customers[i].y;
-        if(!customers[i].mini_active&&!customers[i].mini_done&&
+        bool busy=false;                  // ¿ya hay otro minijuego abierto?
+        for(int j=0;j<MAX_CUSTOMERS;j++)
+            if(customers[j].active&&customers[j].mini_active) busy=true;
+        if(!busy&&!customers[i].mini_active&&!customers[i].mini_done&&
            sqrtf(dx*dx+dy*dy)<22.0f){
             customers[i].mini_active=true;
             customers[i].qte_cursor=customers[i].mash_count=0;
             customers[i].mash_timer=0;
+            customers[i].mini_timer=0;
+            customers[i].seq_pos=0;
         }
         if(!customers[i].mini_active) continue;
 
@@ -629,7 +715,7 @@ void update_afternoon(bool keys[], bool keys_pressed[])
                 success=(c>=customers[i].qte_window&&
                          c<=customers[i].qte_window+customers[i].qte_win_size);
             }
-        } else {
+        } else if(customers[i].mini_type==MINI_MASH){
             customers[i].mash_timer+=1.0f/(FPS*4.0f);
             if(customers[i].mash_timer>=1.0f){
                 done=true; success=(customers[i].mash_count>=customers[i].mash_needed);
@@ -638,6 +724,10 @@ void update_afternoon(bool keys[], bool keys_pressed[])
                 customers[i].mash_count++;
                 if(customers[i].mash_count>=customers[i].mash_needed) done=success=true;
             }
+        } else if(customers[i].mini_type==MINI_SEQUENCE){
+            done=update_sequence(&customers[i],keys_pressed,&success);
+        } else if(customers[i].mini_type==MINI_CHANGE){
+            done=update_change(&customers[i],keys_pressed,&success);
         }
         if(done){
             customers[i].mini_active=false;
@@ -917,6 +1007,50 @@ void draw_item(Item* it)
     al_draw_text(font,al_map_rgb(255,255,255),(int)(ix+3),(int)(iy+2),0,label);
 }
 
+// dir: 0=arriba 1=abajo 2=izq 3=der
+void draw_arrow(float cx, float cy, int dir, ALLEGRO_COLOR color)
+{
+    const float r=8;
+    switch(dir){
+        case 0: al_draw_filled_triangle(cx,cy-r, cx-r,cy+r, cx+r,cy+r, color); break;
+        case 1: al_draw_filled_triangle(cx,cy+r, cx-r,cy-r, cx+r,cy-r, color); break;
+        case 2: al_draw_filled_triangle(cx-r,cy, cx+r,cy-r, cx+r,cy+r, color); break;
+        case 3: al_draw_filled_triangle(cx+r,cy, cx-r,cy-r, cx-r,cy+r, color); break;
+    }
+}
+
+void draw_time_bar(float t)
+{
+    al_draw_filled_rectangle(30,52,30+(1.0f-t)*(BUFFER_W-60),55,al_map_rgb(200,30,30));
+}
+
+void draw_sequence(Customer* c)
+{
+    al_draw_filled_rectangle(30,16,BUFFER_W-30,58,al_map_rgba(0,0,0,210));
+    float start = BUFFER_W/2.0f - (c->seq_len-1)*12.0f;   // centrar las flechas
+    for(int i=0;i<c->seq_len;i++){
+        ALLEGRO_COLOR col = al_map_rgb(150,150,150);                // pendiente
+        if(i<c->seq_pos)       col = al_map_rgb(0,220,0);           // ya hecha
+        else if(i==c->seq_pos) col = al_map_rgb(255,240,0);         // la que toca
+        draw_arrow(start+i*24.0f, 28, c->seq[i], col);
+    }
+    al_draw_text(font,al_map_rgb(255,255,255),BUFFER_W/2,40,
+                 ALLEGRO_ALIGN_CENTRE,"Escanea: repite las flechas!");
+    draw_time_bar(c->mini_timer);
+}
+
+void draw_change(Customer* c)
+{
+    al_draw_filled_rectangle(30,16,BUFFER_W-30,58,al_map_rgba(0,0,0,210));
+    char text[80];
+    snprintf(text,sizeof(text),"Cuenta: $%d  Pago: $%d  Cambio?",c->price,c->paid);
+    al_draw_text(font,al_map_rgb(255,255,255),BUFFER_W/2,22,ALLEGRO_ALIGN_CENTRE,text);
+    snprintf(text,sizeof(text),"[1] $%d    [2] $%d    [3] $%d",
+             c->options[0],c->options[1],c->options[2]);
+    al_draw_text(font,al_map_rgb(255,240,0),BUFFER_W/2,38,ALLEGRO_ALIGN_CENTRE,text);
+    draw_time_bar(c->mini_timer);
+}
+
 void draw_afternoon()
 {
     draw_map_afternoon();
@@ -952,7 +1086,7 @@ void draw_afternoon()
             al_draw_rectangle(bx,by,bx+bw,by+bh,al_map_rgb(180,180,180),1);
             al_draw_text(font,al_map_rgb(255,255,255),BUFFER_W/2,(int)(by+bh+3),
                          ALLEGRO_ALIGN_CENTRE,"Presiona ESPACIO en la zona verde!");
-        } else {
+        } else if(customers[i].mini_type==MINI_MASH){
             al_draw_filled_rectangle(bx,by,bx+bw,by+bh,al_map_rgb(40,40,40));
             float prog=(float)customers[i].mash_count/customers[i].mash_needed;
             if(prog>1)prog=1;
@@ -962,6 +1096,10 @@ void draw_afternoon()
             al_draw_rectangle(bx,by,bx+bw,by+bh,al_map_rgb(180,180,180),1);
             al_draw_text(font,al_map_rgb(255,255,255),BUFFER_W/2,(int)(by+bh+7),
                          ALLEGRO_ALIGN_CENTRE,"Presiona ESPACIO rapido!");
+        } else if(customers[i].mini_type==MINI_SEQUENCE){
+            draw_sequence(&customers[i]);
+        } else if(customers[i].mini_type==MINI_CHANGE){
+            draw_change(&customers[i]);
         }
     }
 
@@ -1100,7 +1238,7 @@ void draw_title()
     al_draw_text(font,al_map_rgb(255,255,80),BUFFER_W/2,42,ALLEGRO_ALIGN_CENTRE,"JUEVES DE FRESCURA");
 
     al_draw_text(font,al_map_rgb(220,200,120),BUFFER_W/2,62,ALLEGRO_ALIGN_CENTRE,"--- TARDE ---");
-    al_draw_text(font,al_map_rgb(200,200,160),BUFFER_W/2,73,ALLEGRO_ALIGN_CENTRE,"WASD = mover   ESPACIO = minijuego");
+    al_draw_text(font,al_map_rgb(200,200,160),BUFFER_W/2,73,ALLEGRO_ALIGN_CENTRE,"WASD = mover   Minijuegos: ESPACIO, FLECHAS, 1-3");
     al_draw_text(font,al_map_rgb(200,200,160),BUFFER_W/2,83,ALLEGRO_ALIGN_CENTRE,"Recoge [C]afe, [K]llaves y [W]alkie antes de la noche");
 
     al_draw_text(font,al_map_rgb(180,140,140),BUFFER_W/2,97,ALLEGRO_ALIGN_CENTRE,"--- NOCHE ---");
